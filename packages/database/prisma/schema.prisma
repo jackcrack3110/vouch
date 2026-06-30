@@ -1,0 +1,609 @@
+// =====================================================================
+// Vouch — Prisma schema (MVP, locked scope)
+// PostgreSQL on Supabase. Auth (phone OTP, sessions, JWT) is handled by
+// Supabase Auth (auth.users). The `User` model below lives in the public
+// schema and its `id` MIRRORS auth.users.id (the Supabase auth UID).
+// A row is created on first authenticated request.
+//
+// HARD RULES baked into this schema:
+//  - NO free-text about other people anywhere (only self `bio`/prompt answers).
+//  - Reputation = structured signals only (SignalKey enum + catalog in @vouch/shared).
+//  - Negative signals are NEVER displayed publicly (publicDisplay handled in code).
+//  - Double-blind: submissions are `sealed` until both submit OR window closes.
+//  - audit_log is append-only (DPDP legal defense). Do not update/delete rows.
+//
+// DEFERRED (NOT in MVP): family accounts, gov-ID (L3), automated liveness,
+//  Redis, ring/anomaly ML, read receipts/typing/reactions, attachments,
+//  multi-tier subscriptions. PostGIS dropped for MVP — using lat/lng floats.
+// =====================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL") // pooled (PgBouncer) for the running app
+  directUrl = env("DIRECT_URL")   // direct connection for migrations
+}
+
+// =====================================================================
+// ENUMS
+// =====================================================================
+
+enum UserRole {
+  USER
+  ADMIN // the founder — single moderator in MVP
+}
+
+enum UserStatus {
+  ACTIVE
+  RESTRICTED // limited (e.g., cannot match/message) pending review
+  BANNED
+  DELETED // soft-deleted; purged by retention job
+}
+
+enum VerificationLevel {
+  L1_PHONE   // Supabase phone OTP (everyone)
+  L2_SELFIE  // selfie upload, manual founder review — gates discovery/messaging
+  L3_GOV_ID  // FUTURE (Phase 2) — present in enum for forward-compat
+}
+
+enum VerificationStatus {
+  PENDING
+  PASSED
+  FAILED
+}
+
+enum Gender {
+  MALE
+  FEMALE
+}
+
+enum Intent {
+  DATING
+  RELATIONSHIP
+  MARRIAGE
+}
+
+enum ModStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum SwipeAction {
+  LIKE
+  PASS
+}
+
+enum MatchStatus {
+  PENDING_OPEN // matched, waiting for the allowed opener to send first message
+  ACTIVE       // conversation opened
+  EXPIRED      // opener window lapsed with no message
+  CLOSED       // unmatched/blocked
+}
+
+enum OpenerRule {
+  WOMEN_FIRST   // dating intent
+  EITHER_PARTY  // marriage/relationship intent
+}
+
+enum InteractionTier {
+  NONE
+  TIER1 // match + message threshold -> etiquette signals
+  TIER2 // "We Met" confirmed -> expanded signals
+}
+
+enum SignalPolarity {
+  POSITIVE
+  NEGATIVE
+}
+
+// MVP signal catalog (labels/weights/publicDisplay live in @vouch/shared).
+enum SignalKey {
+  // positive (publicly shown as badges once confidence threshold met)
+  RESPECTFUL
+  HONEST_PROFILE
+  SERIOUS_INTENTIONS
+  GOOD_COMMUNICATION
+  // negative (NEVER shown publicly — internal score + ranking + moderation)
+  GHOSTING
+  MISLEADING_PROFILE
+  SPAM
+}
+
+enum TrustDisplayState {
+  BUILDING // "🌱 Building Reputation" — below confidence threshold
+  SCORED   // badges + indicators visible
+}
+
+enum ReportCategory {
+  HARASSMENT
+  ABUSE
+  FRAUD_SCAM
+  CATFISH_FAKE
+  INAPPROPRIATE_CONTENT
+  OTHER
+}
+
+enum ReportStatus {
+  OPEN
+  IN_REVIEW
+  RESOLVED
+  DISMISSED
+}
+
+enum CaseState {
+  OPEN
+  IN_REVIEW
+  ACTIONED
+  CLOSED
+}
+
+enum ModActionType {
+  WARN
+  RESTRICT
+  BAN
+  DISMISS
+  REINSTATE
+}
+
+enum AppealState {
+  OPEN
+  UPHELD   // original decision stands
+  ADJUSTED // decision changed in user's favor
+}
+
+enum SubPlan {
+  FREE
+  PREMIUM // single paid tier
+}
+
+enum SubStatus {
+  ACTIVE
+  CANCELLED
+  PAST_DUE
+  EXPIRED
+}
+
+enum ConsentPurpose {
+  TERMS
+  PRIVACY_POLICY
+  DATA_PROCESSING
+  MARKETING
+}
+
+// =====================================================================
+// IDENTITY & PROFILE
+// =====================================================================
+
+model User {
+  id                  String            @id @db.Uuid // == Supabase auth.users.id
+  role                UserRole          @default(USER)
+  status              UserStatus        @default(ACTIVE)
+  highestVerification VerificationLevel @default(L1_PHONE)
+  createdAt           DateTime          @default(now())
+  lastActiveAt        DateTime          @default(now())
+  deletedAt           DateTime?
+
+  // relations
+  profile          Profile?
+  preference       Preference?
+  photos           Photo[]
+  prompts          Prompt[]
+  verifications    Verification[]
+  subscription     Subscription?
+  trustScore       TrustScore?
+  consents         ConsentRecord[]
+  devices          Device[]
+
+  swipesMade       Swipe[]                @relation("SwipeActor")
+  swipesReceived   Swipe[]                @relation("SwipeTarget")
+  matchesAsA       Match[]                @relation("MatchUserA")
+  matchesAsB       Match[]                @relation("MatchUserB")
+  messagesSent     Message[]
+  blocksMade       Block[]                @relation("Blocker")
+  blocksReceived   Block[]                @relation("Blocked")
+  reviewsWritten   ReputationSubmission[] @relation("Reviewer")
+  reviewsAbout     ReputationSubmission[] @relation("Subject")
+  reportsFiled     Report[]               @relation("Reporter")
+  reportsAbout     Report[]               @relation("ReportSubject")
+  trustHistory     TrustScoreHistory[]
+  moderationCases  ModerationCase[]
+  appeals          Appeal[]
+
+  @@index([status])
+  @@index([lastActiveAt])
+  @@map("users")
+}
+
+model Profile {
+  userId      String   @id @db.Uuid
+  displayName String
+  dob         DateTime @db.Date // app enforces 21–40
+  gender      Gender
+  intent      Intent   @default(DATING)
+  bio         String?  @db.VarChar(500) // ABOUT SELF ONLY
+  // optional, never mandatory filters
+  religion    String?
+  community   String?
+  languages   String[]
+  city        String?
+  lat         Float?
+  lng         Float?
+  heightCm    Int?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([intent])
+  @@index([gender])
+  @@map("profiles")
+}
+
+model Photo {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  url       String // R2 key/URL
+  position  Int       @default(0)
+  modStatus ModStatus @default(PENDING)
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, position])
+  @@map("photos")
+}
+
+model Prompt {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  promptKey String // e.g. "ideal_sunday" (catalog in @vouch/shared)
+  answer    String    @db.VarChar(300) // self-expression only
+  position  Int       @default(0)
+  modStatus ModStatus @default(PENDING)
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("prompts")
+}
+
+model Preference {
+  userId         String   @id @db.Uuid
+  ageMin         Int      @default(21)
+  ageMax         Int      @default(40)
+  distanceKm     Int      @default(50)
+  genderPref     Gender
+  religionFilter String[]
+  communityFilter String[]
+  languageFilter String[]
+  updatedAt      DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("preferences")
+}
+
+model Verification {
+  id          String             @id @default(uuid()) @db.Uuid
+  userId      String             @db.Uuid
+  level       VerificationLevel
+  status      VerificationStatus @default(PENDING)
+  // For L2: encrypted reference to the selfie under review. Raw media is
+  // PURGED from R2 after the decision (DPDP minimization). No vendor in MVP.
+  evidenceRef String?
+  reviewedBy  String?            @db.Uuid // admin/founder user id
+  reason      String? // internal note for FAILED (not about another person)
+  createdAt   DateTime           @default(now())
+  decidedAt   DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status])
+  @@index([userId, level])
+  @@map("verifications")
+}
+
+// =====================================================================
+// DISCOVERY & MESSAGING
+// =====================================================================
+
+model Swipe {
+  id        String      @id @default(uuid()) @db.Uuid
+  actorId   String      @db.Uuid
+  targetId  String      @db.Uuid
+  action    SwipeAction
+  createdAt DateTime    @default(now())
+
+  actor  User @relation("SwipeActor", fields: [actorId], references: [id], onDelete: Cascade)
+  target User @relation("SwipeTarget", fields: [targetId], references: [id], onDelete: Cascade)
+
+  @@unique([actorId, targetId])
+  @@index([targetId, action]) // "who liked me"
+  @@map("swipes")
+}
+
+model Match {
+  id         String      @id @default(uuid()) @db.Uuid
+  userAId    String      @db.Uuid // ordered: userAId < userBId to dedupe
+  userBId    String      @db.Uuid
+  intent     Intent // intent governing this match
+  openerRule OpenerRule
+  status     MatchStatus @default(PENDING_OPEN)
+  expiresAt  DateTime // 24h (dating) / 72h (marriage) opener window
+  openedAt   DateTime?
+  createdAt  DateTime    @default(now())
+
+  userA        User          @relation("MatchUserA", fields: [userAId], references: [id], onDelete: Cascade)
+  userB        User          @relation("MatchUserB", fields: [userBId], references: [id], onDelete: Cascade)
+  conversation Conversation?
+  interaction  InteractionRecord?
+
+  @@unique([userAId, userBId])
+  @@index([status, expiresAt])
+  @@map("matches")
+}
+
+model Conversation {
+  id        String   @id @default(uuid()) @db.Uuid
+  matchId   String   @unique @db.Uuid
+  lastMsgAt DateTime?
+  createdAt DateTime @default(now())
+
+  match    Match     @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  messages Message[]
+
+  @@map("conversations")
+}
+
+model Message {
+  id             String    @id @default(uuid()) @db.Uuid
+  conversationId String    @db.Uuid
+  senderId       String    @db.Uuid
+  // Text only in MVP (no attachments/media/voice). MVP relies on Supabase
+  // at-rest encryption; app-layer column encryption is Phase 2.
+  body           String    @db.VarChar(2000)
+  createdAt      DateTime  @default(now())
+  deletedAt      DateTime? // retention job purges per policy
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sender       User         @relation(fields: [senderId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@map("messages")
+}
+
+// =====================================================================
+// INTERACTION & REPUTATION
+// =====================================================================
+
+model InteractionRecord {
+  id        String          @id @default(uuid()) @db.Uuid
+  matchId   String          @unique @db.Uuid
+  tier      InteractionTier @default(NONE)
+
+  // Tier 1: match + N messages over M hours (system-detected)
+  t1QualifiedAt DateTime?
+
+  // Tier 2: one-sided "We Met" + silent verification window
+  metDeclaredById String?   @db.Uuid
+  metDeclaredAt   DateTime?
+  metObjectionAt  DateTime?
+  metConfirmedAt  DateTime?
+
+  // Review window (double-blind submissions accepted between open/close)
+  reviewWindowOpensAt  DateTime?
+  reviewWindowClosesAt DateTime?
+
+  match       Match                  @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  submissions ReputationSubmission[]
+
+  @@index([tier])
+  @@map("interaction_records")
+}
+
+model ReputationSubmission {
+  id            String          @id @default(uuid()) @db.Uuid
+  interactionId String          @db.Uuid
+  reviewerId    String          @db.Uuid
+  subjectId     String          @db.Uuid
+  signalKey     SignalKey
+  tier          InteractionTier
+  // double-blind: sealed until both submit OR window closes
+  sealed        Boolean         @default(true)
+  revealedAt    DateTime?
+  // snapshot of reviewer's weight at submission time (verif level * recency)
+  reviewerWeight Float          @default(1.0)
+  createdAt     DateTime        @default(now())
+
+  interaction InteractionRecord @relation(fields: [interactionId], references: [id], onDelete: Cascade)
+  reviewer    User              @relation("Reviewer", fields: [reviewerId], references: [id], onDelete: Cascade)
+  subject     User              @relation("Subject", fields: [subjectId], references: [id], onDelete: Cascade)
+
+  // anti-spam: one of each signal per interaction per reviewer
+  @@unique([interactionId, reviewerId, signalKey])
+  @@index([subjectId])
+  @@map("reputation_submissions")
+}
+
+model TrustScore {
+  userId            String            @id @db.Uuid
+  score             Float             @default(75) // 0–100 internal (prior m=0.75)
+  confidence        Float             @default(0) // 0–1
+  displayState      TrustDisplayState @default(BUILDING)
+  positiveBadges    SignalKey[] // publicly shown
+  visibilityModifier Float            @default(1.0) // ranking multiplier (negatives feed here, hidden)
+  positiveMass      Float             @default(0) // P
+  negativeMass      Float             @default(0) // N
+  lastComputedAt    DateTime          @default(now())
+  decayAppliedAt    DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("trust_scores")
+}
+
+// append-only history of score changes
+model TrustScoreHistory {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @db.Uuid
+  score      Float
+  confidence Float
+  reason     String // e.g. "submission", "decay", "moderation_adjust"
+  createdAt  DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("trust_score_history")
+}
+
+// =====================================================================
+// SAFETY, MODERATION, COMPLIANCE
+// =====================================================================
+
+model Report {
+  id         String         @id @default(uuid()) @db.Uuid
+  reporterId String         @db.Uuid
+  subjectId  String         @db.Uuid
+  category   ReportCategory
+  // structured context only (e.g. messageId/conversationId) — NOT free text about a person
+  contextRef String?
+  status     ReportStatus   @default(OPEN)
+  createdAt  DateTime       @default(now())
+
+  reporter User            @relation("Reporter", fields: [reporterId], references: [id], onDelete: Cascade)
+  subject  User            @relation("ReportSubject", fields: [subjectId], references: [id], onDelete: Cascade)
+  case     ModerationCase? @relation(fields: [caseId], references: [id])
+  caseId   String?         @db.Uuid
+
+  @@index([status])
+  @@index([subjectId])
+  @@map("reports")
+}
+
+model ModerationCase {
+  id        String    @id @default(uuid()) @db.Uuid
+  subjectId String    @db.Uuid
+  source    String // "report" | "score_threshold" | "appeal"
+  severity  Int       @default(1)
+  state     CaseState @default(OPEN)
+  createdAt DateTime  @default(now())
+
+  subject User               @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  reports Report[]
+  actions ModerationAction[]
+
+  @@index([state, severity])
+  @@map("moderation_cases")
+}
+
+model ModerationAction {
+  id            String        @id @default(uuid()) @db.Uuid
+  caseId        String        @db.Uuid
+  moderatorId   String        @db.Uuid // founder/admin
+  action        ModActionType
+  justification String // REQUIRED — internal rationale (not about a third party)
+  createdAt     DateTime      @default(now())
+
+  case ModerationCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+
+  @@index([caseId])
+  @@map("moderation_actions")
+}
+
+model Appeal {
+  id         String      @id @default(uuid()) @db.Uuid
+  subjectId  String      @db.Uuid
+  targetType String // "moderation_action" | "reputation"
+  targetId   String      @db.Uuid
+  state      AppealState @default(OPEN)
+  resolution String?
+  createdAt  DateTime    @default(now())
+  resolvedAt DateTime?
+
+  subject User @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+
+  @@index([state])
+  @@map("appeals")
+}
+
+/// Append-only audit trail. NEVER update or delete rows. DPDP legal defense.
+model AuditLog {
+  id        String   @id @default(uuid()) @db.Uuid
+  actorId   String?  @db.Uuid // null = system
+  action    String
+  entity    String
+  entityId  String
+  before    Json?
+  after     Json?
+  createdAt DateTime @default(now())
+
+  @@index([entity, entityId])
+  @@index([createdAt])
+  @@map("audit_log")
+}
+
+// =====================================================================
+// ACCOUNTS & CONSENT
+// =====================================================================
+
+model Subscription {
+  id               String    @id @default(uuid()) @db.Uuid
+  userId           String    @unique @db.Uuid
+  plan             SubPlan   @default(FREE)
+  status           SubStatus @default(ACTIVE)
+  provider         String    @default("razorpay")
+  providerSubId    String?
+  currentPeriodEnd DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([status])
+  @@map("subscriptions")
+}
+
+model ConsentRecord {
+  id        String         @id @default(uuid()) @db.Uuid
+  userId    String         @db.Uuid
+  purpose   ConsentPurpose
+  granted   Boolean
+  version   String // policy version string
+  createdAt DateTime       @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, purpose])
+  @@map("consent_records")
+}
+
+model Block {
+  blockerId String   @db.Uuid
+  blockedId String   @db.Uuid
+  createdAt DateTime @default(now())
+
+  blocker User @relation("Blocker", fields: [blockerId], references: [id], onDelete: Cascade)
+  blocked User @relation("Blocked", fields: [blockedId], references: [id], onDelete: Cascade)
+
+  @@id([blockerId, blockedId])
+  @@map("blocks")
+}
+
+model Device {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @db.Uuid
+  pushToken String   @unique
+  platform  String // "web"
+  lastSeen  DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("devices")
+}

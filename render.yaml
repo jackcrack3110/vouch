@@ -1,0 +1,20 @@
+# Render blueprint for the Vouch API (Free tier).
+# NOTE: Free web services sleep after ~15 min idle (cold start + WS drop).
+# Pair with a free cron-job.org GET {url}/api/v1/health every ~10 min.
+services:
+  - type: web
+    name: vouch-api
+    runtime: node
+    plan: free
+    region: singapore # closest Render region to India
+    branch: main
+    buildCommand: pnpm install --frozen-lockfile && pnpm db:generate && pnpm --filter @vouch/api build
+    startCommand: pnpm --filter @vouch/api start
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      # The rest are set in the Render dashboard (do NOT commit secrets):
+      # DATABASE_URL, DIRECT_URL, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY,
+      # SUPABASE_JWT_SECRET, CORS_ORIGIN, R2_*, RESEND_API_KEY, SENTRY_DSN,
+      # RAZORPAY_*

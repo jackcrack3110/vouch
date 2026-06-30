@@ -1,0 +1,32 @@
+{
+  "name": "vouch",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Vouch (working name) — trust-first dating PWA. Bootstrapped MVP monorepo.",
+  "packageManager": "pnpm@9.7.0",
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=9.0.0"
+  },
+  "scripts": {
+    "build": "turbo run build",
+    "dev": "turbo run dev",
+    "lint": "turbo run lint",
+    "typecheck": "turbo run typecheck",
+    "test": "turbo run test",
+    "format": "prettier --write \"**/*.{ts,tsx,js,jsx,json,md}\"",
+    "format:check": "prettier --check \"**/*.{ts,tsx,js,jsx,json,md}\"",
+    "db:generate": "pnpm --filter @vouch/database generate",
+    "db:migrate": "pnpm --filter @vouch/database migrate:dev",
+    "db:deploy": "pnpm --filter @vouch/database migrate:deploy",
+    "db:studio": "pnpm --filter @vouch/database studio"
+  },
+  "devDependencies": {
+    "@typescript-eslint/eslint-plugin": "^7.16.0",
+    "@typescript-eslint/parser": "^7.16.0",
+    "eslint": "^8.57.0",
+    "prettier": "^3.3.3",
+    "turbo": "^2.0.9",
+    "typescript": "^5.5.4"
+  }
+}
