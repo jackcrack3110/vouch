@@ -1,5 +1,7 @@
 # Vouch (working name)
 
+[![CI](https://github.com/jackcrack3110/vouch/actions/workflows/ci.yml/badge.svg)](https://github.com/jackcrack3110/vouch/actions/workflows/ci.yml)
+
 > Meet people worth vouching for. — A trust-first dating PWA. Bootstrapped MVP.
 
 This monorepo holds everything for the Vouch MVP. The MVP exists to validate **five hypotheses** and nothing else:
