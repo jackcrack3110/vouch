@@ -13,6 +13,11 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      # Prisma's schema validation resolves these but never connects —
+      # dummy values are enough for `prisma generate` / `prisma validate` in CI.
+      DATABASE_URL: postgresql://user:pass@localhost:5432/vouch?pgbouncer=true
+      DIRECT_URL: postgresql://user:pass@localhost:5432/vouch
     steps:
       - uses: actions/checkout@v4
 
